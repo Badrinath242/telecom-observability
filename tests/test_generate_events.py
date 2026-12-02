@@ -1,4 +1,5 @@
 import json
+import logging
 import random
 import subprocess
 import sys
@@ -6,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from pydantic import ValidationError
@@ -36,8 +37,13 @@ def _write_json(path: Path, payload) -> Path:
     return path
 
 
-def _printed_events(output: str) -> list[dict]:
-    return [json.loads(line) for line in output.splitlines() if line.strip().startswith("{")]
+def _logged_events(caplog) -> list[dict]:
+    events = []
+    for record in caplog.records:
+        message = record.getMessage().strip()
+        if message.startswith("{"):
+            events.append(json.loads(message))
+    return events
 
 
 def _stop_after(cycles: int) -> tuple[Callable[[float], None], list]:
@@ -346,18 +352,22 @@ class TestGenerateEvent:
 
 
 class TestRunSimulator:
-    def test_one_cycle_prints_events_in_order_and_stops(self, capsys):
+    def test_one_cycle_logs_events_in_order_and_stops(self, caplog):
         towers = (
             BTS(tower_id="A-1", region="East"),
             BTS(tower_id="B-2", region="West"),
         )
         sleep, calls = _stop_after(1)
 
-        with patch("simulator.generate_events.time.sleep", side_effect=sleep):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=sleep),
+        ):
             assert run_simulator(towers, interval_seconds=3) is None
 
-        output = capsys.readouterr().out
-        events = _printed_events(output)
+        output = caplog.text
+        events = _logged_events(caplog)
         assert "--- Cycle 1 | Generating 2 events ---" in output
         assert output.count("Simulator stopped.") == 1
         assert [event["tower_id"] for event in events] == ["A-1", "B-2"]
@@ -368,7 +378,7 @@ class TestRunSimulator:
         for payload in events:
             TelecomEvent.model_validate(payload)
 
-    def test_each_cycle_gets_a_new_timestamp(self, capsys):
+    def test_each_cycle_gets_a_new_timestamp(self, caplog):
         times = [
             datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc),
             datetime(2026, 1, 1, 0, 0, 5, tzinfo=timezone.utc),
@@ -386,13 +396,15 @@ class TestRunSimulator:
         sleep, calls = _stop_after(2)
 
         with (
+            caplog.at_level(logging.INFO),
             patch("simulator.generate_events.datetime", SequenceDateTime),
+            patch("simulator.generate_events.send_event"),
             patch("simulator.generate_events.time.sleep", side_effect=sleep),
         ):
             run_simulator(towers, 5)
 
-        output = capsys.readouterr().out
-        events = _printed_events(output)
+        output = caplog.text
+        events = _logged_events(caplog)
         assert "--- Cycle 1 | Generating 2 events ---" in output
         assert "--- Cycle 2 | Generating 2 events ---" in output
         assert "Cycle 3" not in output
@@ -405,32 +417,43 @@ class TestRunSimulator:
         assert datetime.fromisoformat(events[0]["timestamp"]) == times[0]
         assert datetime.fromisoformat(events[2]["timestamp"]) == times[1]
 
-    def test_empty_tower_list_still_cycles(self, capsys):
+    def test_empty_tower_list_still_cycles(self, caplog):
         sleep, calls = _stop_after(1)
 
-        with patch("simulator.generate_events.time.sleep", side_effect=sleep):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=sleep),
+        ):
             run_simulator([], interval_seconds=2)
 
-        output = capsys.readouterr().out
+        output = caplog.text
         assert "--- Cycle 1 | Generating 0 events ---" in output
         assert "Simulator stopped." in output
-        assert _printed_events(output) == []
+        assert _logged_events(caplog) == []
         assert calls == [2]
 
-    def test_default_interval_is_five_seconds(self, capsys):
+    def test_default_interval_is_five_seconds(self, caplog):
         sleep, calls = _stop_after(1)
 
-        with patch("simulator.generate_events.time.sleep", side_effect=sleep):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=sleep),
+        ):
             run_simulator([BTS(tower_id="A-1", region="East")])
 
         assert calls == [5]
-        assert "Generating 1 events" in capsys.readouterr().out
+        assert "Generating 1 events" in caplog.text
 
     @pytest.mark.parametrize("interval", [0, 1, 5, 30, -1])
     def test_interval_is_forwarded_unchanged(self, interval):
         sleep, calls = _stop_after(1)
 
-        with patch("simulator.generate_events.time.sleep", side_effect=sleep):
+        with (
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=sleep),
+        ):
             run_simulator([BTS(tower_id="A-1", region="East")], interval_seconds=interval)
 
         assert calls == [interval]
@@ -448,6 +471,7 @@ class TestRunSimulator:
 
         with (
             patch("simulator.generate_events.datetime", FrozenDateTime),
+            patch("simulator.generate_events.send_event"),
             patch("simulator.generate_events.time.sleep", side_effect=sleep),
             patch("simulator.generate_events.generate_event", wraps=generate_event) as generate,
         ):
@@ -457,46 +481,59 @@ class TestRunSimulator:
         assert generate.call_args_list[0].args == (towers[0], fixed)
         assert generate.call_args_list[1].args == (towers[1], fixed)
 
-    def test_keyboard_interrupt_during_generation_stops_cleanly(self, capsys):
+    def test_keyboard_interrupt_during_generation_stops_cleanly(self, caplog):
         sleep, calls = _stop_after(1)
 
         with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
             patch("simulator.generate_events.time.sleep", side_effect=sleep),
             patch("simulator.generate_events.generate_event", side_effect=KeyboardInterrupt),
         ):
             run_simulator([BTS(tower_id="A-1", region="East")], interval_seconds=4)
 
-        output = capsys.readouterr().out
+        output = caplog.text
         assert "--- Cycle 1 | Generating 1 events ---" in output
         assert "Simulator stopped." in output
-        assert _printed_events(output) == []
+        assert _logged_events(caplog) == []
         assert calls == []
 
-    def test_other_exceptions_propagate(self, capsys):
-        with patch("simulator.generate_events.time.sleep", side_effect=RuntimeError("clock failed")):
+    def test_other_exceptions_propagate(self, caplog):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=RuntimeError("clock failed")),
+        ):
             with pytest.raises(RuntimeError, match="clock failed"):
                 run_simulator([BTS(tower_id="A-1", region="East")], interval_seconds=1)
 
-        assert "Simulator stopped." not in capsys.readouterr().out
+        assert "Simulator stopped." not in caplog.text
 
-    def test_system_exit_is_not_treated_as_a_stop_request(self, capsys):
-        with patch("simulator.generate_events.time.sleep", side_effect=SystemExit(2)):
+    def test_system_exit_is_not_treated_as_a_stop_request(self, caplog):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=SystemExit(2)),
+        ):
             with pytest.raises(SystemExit) as exc_info:
                 run_simulator([BTS(tower_id="A-1", region="East")], interval_seconds=1)
 
         assert exc_info.value.code == 2
-        assert "Simulator stopped." not in capsys.readouterr().out
+        assert "Simulator stopped." not in caplog.text
 
-    def test_generate_event_errors_propagate(self, capsys):
-        with patch("simulator.generate_events.generate_event", side_effect=ValueError("bad tower")):
+    def test_generate_event_errors_propagate(self, caplog):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.generate_event", side_effect=ValueError("bad tower")),
+        ):
             with pytest.raises(ValueError, match="bad tower"):
                 run_simulator([BTS(tower_id="A-1", region="East")])
 
-        output = capsys.readouterr().out
-        assert "Cycle 1" in output
-        assert "Simulator stopped." not in output
+        assert "Cycle 1" in caplog.text
+        assert "Simulator stopped." not in caplog.text
 
-    def test_pipeline_from_file_through_printing(self, tmp_path, capsys):
+    def test_pipeline_from_file_through_logging(self, tmp_path, caplog):
         path = _write_json(
             tmp_path / "towers.json",
             [
@@ -507,11 +544,15 @@ class TestRunSimulator:
         towers = load_towers(path)
         sleep, calls = _stop_after(1)
 
-        with patch("simulator.generate_events.time.sleep", side_effect=sleep):
+        with (
+            caplog.at_level(logging.INFO),
+            patch("simulator.generate_events.send_event"),
+            patch("simulator.generate_events.time.sleep", side_effect=sleep),
+        ):
             run_simulator(towers, interval_seconds=1)
 
-        output = capsys.readouterr().out
-        events = _printed_events(output)
+        output = caplog.text
+        events = _logged_events(caplog)
         assert [(tower.tower_id, tower.region) for tower in towers] == [
             ("TYO-001", "東京"),
             ("DEL-009", "Delhi"),
@@ -539,14 +580,19 @@ class TestModuleEntry:
         assert completed.stdout == ""
         assert completed.stderr == ""
 
-    def test_main_loads_the_bundled_network_and_stops_on_interrupt(self, capsys):
-        with patch("time.sleep", side_effect=KeyboardInterrupt) as sleep:
+    def test_main_loads_the_bundled_network_and_stops_on_interrupt(self, caplog):
+        response = MagicMock(status_code=201)
+        with (
+            caplog.at_level(logging.INFO),
+            patch("requests.Session.post", return_value=response),
+            patch("time.sleep", side_effect=KeyboardInterrupt) as sleep,
+        ):
             import runpy
 
             runpy.run_path(str(SIMULATOR_SCRIPT), run_name="__main__")
 
-        output = capsys.readouterr().out
-        events = _printed_events(output)
+        output = caplog.text
+        events = _logged_events(caplog)
         assert sleep.call_args_list == [call(5)]
         assert "--- Cycle 1 | Generating 10 events ---" in output
         assert output.count("Simulator stopped.") == 1
