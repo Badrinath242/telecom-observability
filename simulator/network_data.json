@@ -1,0 +1,42 @@
+[
+  {
+    "tower_id": "BLR-001",
+    "region": "Bangalore"
+  },
+  {
+    "tower_id": "BLR-002",
+    "region": "Bangalore"
+  },
+  {
+    "tower_id": "BLR-003",
+    "region": "Bangalore"
+  },
+  {
+    "tower_id": "HYD-001",
+    "region": "Hyderabad"
+  },
+  {
+    "tower_id": "HYD-002",
+    "region": "Hyderabad"
+  },
+  {
+    "tower_id": "CHN-001",
+    "region": "Chennai"
+  },
+  {
+    "tower_id": "CHN-002",
+    "region": "Chennai"
+  },
+  {
+    "tower_id": "MUM-001",
+    "region": "Mumbai"
+  },
+  {
+    "tower_id": "MUM-002",
+    "region": "Mumbai"
+  },
+  {
+    "tower_id": "DEL-001",
+    "region": "Delhi"
+  }
+]
